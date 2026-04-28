@@ -4,7 +4,6 @@ import time
 from PySide6.QtCore import Qt, QPointF, QRectF, QSize, QEvent
 from PySide6.QtGui import QColor, QPainter, QPen, QFontMetrics
 from PySide6.QtWidgets import (
-    QApplication,
     QWidget,
     QLabel,
     QPushButton,
@@ -325,6 +324,9 @@ class RotaryKnob(QWidget):
         self.on_rotate = None
         self.on_push = None
 
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+
     def set_callbacks(self, on_rotate, on_push):
         self.on_rotate = on_rotate
         self.on_push = on_push
@@ -333,6 +335,10 @@ class RotaryKnob(QWidget):
         self._size = max(60, size_px)
         self._pen_w = max(2, pen_w)
         self.setFixedSize(self._size, self._size)
+        self.update()
+
+    def rotate_visual(self, steps: int):
+        self._angle += steps * 0.12
         self.update()
 
     def paintEvent(self, event):
@@ -397,6 +403,7 @@ class RotaryKnob(QWidget):
 
         step_rad = 0.12
         steps = int(delta / step_rad)
+
         if steps != 0:
             self._angle += steps * step_rad
             self._last_angle = angle
@@ -406,8 +413,10 @@ class RotaryKnob(QWidget):
             self._last_step_ts = now
 
             mult = self._fast_mult if dt < self._fast_dt else 1
+
             if self.on_rotate is not None:
                 self.on_rotate(steps, mult)
+
             self.update()
             event.accept()
 
@@ -421,15 +430,27 @@ class RotaryKnob(QWidget):
             self._last_angle = None
             event.accept()
 
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+
+        if delta == 0:
+            return
+
+        steps = 1 if delta > 0 else -1
+        mult = self._fast_mult if event.modifiers() & Qt.ShiftModifier else 1
+
+        if self.on_rotate is not None:
+            self.on_rotate(steps, mult)
+
+        self.rotate_visual(steps)
+        event.accept()
+
 
 class MainWindow(QWidget):
     def __init__(self, show_onscreen_controls: bool = True):
         super().__init__()
         self.show_onscreen_controls = show_onscreen_controls
         self.controller = None
-
-        self._wheel_skip_next = False
-        self._last_wheel_time = 0.0
 
         self.setWindowTitle("Svejserundbord – UI")
         self.setMinimumSize(styles.WINDOW_MIN_W, styles.WINDOW_MIN_H)
@@ -438,6 +459,60 @@ class MainWindow(QWidget):
         self._build_ui()
         self._apply_style()
         self._apply_scaling()
+
+        self._install_encoder_event_filter(self)
+
+    def _install_encoder_event_filter(self, widget):
+        widget.installEventFilter(self)
+
+        for child in widget.findChildren(QWidget):
+            child.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel:
+            self._handle_encoder_wheel(event)
+            return True
+
+        if event.type() == QEvent.KeyPress:
+            if self._handle_encoder_key(event):
+                return True
+
+        return super().eventFilter(obj, event)
+
+    def _handle_encoder_wheel(self, event):
+        delta = event.angleDelta().y()
+
+        if delta == 0:
+            return
+
+        steps = 1 if delta > 0 else -1
+        mult = 50 if event.modifiers() & Qt.ShiftModifier else 1
+
+        if self.controller is not None:
+            self.controller.handle_knob_steps(steps, mult)
+
+        if self.knob is not None:
+            self.knob.rotate_visual(steps)
+
+        event.accept()
+
+    def _handle_encoder_key(self, event) -> bool:
+        key_text = event.text().lower()
+
+        if self.controller is None:
+            return False
+
+        if key_text == "c":
+            self.controller.handle_knob_push()
+            event.accept()
+            return True
+
+        if key_text == "r":
+            self.controller.handle_zero_clicked()
+            event.accept()
+            return True
+
+        return False
 
     def _wrap_panel(self) -> QFrame:
         panel = QFrame()
@@ -843,10 +918,6 @@ class MainWindow(QWidget):
     def connect_controller(self, controller):
         self.controller = controller
 
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
-
         if self.power_toggle is not None:
             self.power_toggle.toggled.connect(controller.handle_power_toggled)
 
@@ -870,60 +941,6 @@ class MainWindow(QWidget):
                 controller.handle_knob_steps,
                 controller.handle_knob_push,
             )
-
-    def eventFilter(self, watched, event):
-        if self.controller is None:
-            return super().eventFilter(watched, event)
-
-        if not self.isActiveWindow():
-            return super().eventFilter(watched, event)
-
-        if event.type() == QEvent.Wheel:
-            delta = event.angleDelta().y()
-
-            if delta == 0:
-                return True
-
-            self._wheel_skip_next = not self._wheel_skip_next
-            if self._wheel_skip_next:
-                return True
-
-            now = time.time()
-            dt = now - self._last_wheel_time if self._last_wheel_time > 0 else 999.0
-            self._last_wheel_time = now
-
-            if dt < 0.035:
-                mult = 20
-            elif dt < 0.070:
-                mult = 10
-            elif dt < 0.120:
-                mult = 5
-            else:
-                mult = 1
-
-            if delta > 0:
-                self.controller.handle_knob_steps(1, mult)
-                return True
-
-            if delta < 0:
-                self.controller.handle_knob_steps(-1, mult)
-                return True
-
-        if event.type() == QEvent.KeyPress:
-            if event.isAutoRepeat():
-                return True
-
-            key = event.key()
-
-            if key == Qt.Key_C:
-                self.controller.handle_knob_push()
-                return True
-
-            if key == Qt.Key_R:
-                self.controller.handle_direction_clicked()
-                return True
-
-        return super().eventFilter(watched, event)
 
     def render(self, state: ViewState):
         if self.lbl_pedal_val is not None:
@@ -1001,11 +1018,7 @@ class MainWindow(QWidget):
             self.btn_estop.setEnabled(state.estop_button_enabled)
             self.btn_estop.set_latched(state.estop_latched)
 
-        if (
-            self.pedal_slider is not None
-            and state.estop_latched
-            and self.pedal_slider.value() != 0
-        ):
+        if self.pedal_slider is not None and state.estop_latched and self.pedal_slider.value() != 0:
             self.pedal_slider.blockSignals(True)
             self.pedal_slider.setValue(0)
             self.pedal_slider.blockSignals(False)
